@@ -1,38 +1,61 @@
+import sqlite3
+from pathlib import Path
+
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+
+try:
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    _HAS_SQLITE_SAVER = True
+except ImportError:
+    from langgraph.checkpoint.memory import MemorySaver
+    _HAS_SQLITE_SAVER = False
 
 from backend.guardrails.pii import install_langsmith_masking
 install_langsmith_masking()      # أرقام التليفونات والأسامي بتتخفي قبل ما أي trace يتبعت لـ LangSmith
 
-from backend.schema.state import AgentState, PropertyItem
-from backend.agents.routing_node import supervisor_router_node
-from backend.agents.intent_detector import detect_intent_node
-from backend.agents.input_node import input_node
-from backend.agents.sketch_2D_to_svg_node import sketch_to_svg_node
-from backend.agents.matching_node import match_properties_node, select_property_node
-from backend.agents.final_report_node import telegram_report_node
-from backend.agents.furniture_node import furniture_node
-from backend.agents.routing_node import routing_node ##
-from backend.agents.staging_3d_node import staging_3d_node
+# from backend.schema.state import AgentState, PropertyItem
+# from backend.agents.routing_node import supervisor_router_node
+# from backend.agents.intent_detector import detect_intent_node
+# from backend.agents.input_node import input_node
+# from backend.agents.sketch_2D_to_svg_node import sketch_to_svg_node
+# from backend.agents.matching_node import match_properties_node, select_property_node
+# from backend.agents.final_report_node import telegram_report_node
+# from backend.agents.furniture_node import furniture_node
+# from backend.agents.routing_node import routing_node ##
+# from backend.agents.staging_3d_node import staging_3d_node
+from backend.schema.contracts import GraphStateModel
+from backend.schema.node_contracts import (
+    guarded_supervisor_router,
+    guarded_detect_intent,
+    guarded_input_node,
+    guarded_match_properties,
+    guarded_select_property,
+    guarded_sketch_to_svg,
+    guarded_staging_3d,
+    guarded_routing_node,
+    guarded_furniture,
+)
 
+def _get_field(state, key: str, default=None):
+    if isinstance(state, dict):
+        return state.get(key, default)
+    return getattr(state, key, default)
 
-builder = StateGraph(AgentState)
-builder.add_node("supervisor_router", supervisor_router_node)
+builder = StateGraph(GraphStateModel)
 
-builder.add_node("detect_micro_intent", detect_intent_node)
-builder.add_node("input_extraction", input_node)
-builder.add_node("match_properties", match_properties_node)
-builder.add_node("select_property", select_property_node)
-builder.add_node("sketch_to_svg", sketch_to_svg_node)
-builder.add_node("staging_3d", staging_3d_node)
-builder.add_node("routing", routing_node)
-builder.add_node("furniture", furniture_node)
-
+builder.add_node("supervisor_router", guarded_supervisor_router)
+builder.add_node("detect_micro_intent", guarded_detect_intent)
+builder.add_node("input_extraction", guarded_input_node)
+builder.add_node("match_properties", guarded_match_properties)
+builder.add_node("select_property", guarded_select_property)
+builder.add_node("sketch_to_svg", guarded_sketch_to_svg)
+builder.add_node("staging_3d", guarded_staging_3d)
+builder.add_node("routing", guarded_routing_node)
+builder.add_node("furniture", guarded_furniture)
 builder.add_edge(START, "supervisor_router")
 
-def route_macro_intent(state: AgentState) -> str:
-    intent = state.get("macro_intent")
-    extra=""
+def route_macro_intent(state: GraphStateModel) -> str:
+    intent = _get_field(state, "macro_intent")
    
     if intent== "search_by_reqs":
         return "user_enter_reqs_in_intent_detector" #intent detector + micro intent= new search
@@ -66,8 +89,8 @@ builder.add_conditional_edges(
 )
 
 
-def route_micro_intent(state: AgentState) -> str:
-    micro_intent = state.get("micro_intent")
+def route_micro_intent(state: GraphStateModel) -> str:
+    micro_intent = _get_field(state,"micro_intent")
     
     if micro_intent in ["new_search", "modify_search"]:
         print("new search here")
@@ -103,7 +126,7 @@ builder.add_edge("staging_3d", "routing")
 
 builder.add_conditional_edges(
     "routing",
-    lambda state: state.get("next_step"),
+    lambda state: _get_field(state, "next_step"),
     {
         "furniture": "furniture",
         "retry": "staging_3d",
@@ -114,5 +137,12 @@ builder.add_edge("furniture", END)
 
 
 
-memory = MemorySaver()
+if _HAS_SQLITE_SAVER:
+    db_path = Path("data/checkpoints")
+    db_path.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path / "semsar_state.sqlite"), check_same_thread=False)
+    memory = SqliteSaver(conn)
+else:
+    memory = MemorySaver()
+
 the_Orchestrator = builder.compile(checkpointer=memory)

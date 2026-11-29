@@ -232,7 +232,7 @@ def routing_node(state: AgentState) -> dict:
         return {"next_step": "retry"}
 
     if model_state.status == "failed":
-        return {"next_step": "error", "error": model_state.error or "3D model build failed."}
+        return {"next_step": "error", "error_message": model_state.error or "3D model build failed."}
 
     # status == "ready" -> hand off to furniture placement
     return {"next_step": "furniture"}
