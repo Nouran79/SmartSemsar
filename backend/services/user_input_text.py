@@ -18,7 +18,7 @@ import gradio as gr
 from pydantic import BaseModel, Field
 from faster_whisper import WhisperModel
 from backend.schema.state import CustomerRequirements
-
+from backend.schema.contracts import DEFAULT_LLM_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC
 
 # ---------- 1) Schema ----------
 # class CustomerRequirements(BaseModel):
@@ -68,7 +68,8 @@ def transcribe_voice_note(file_path: str) -> str:
         try:
             from groq import Groq
             with open(file_path, "rb") as f:
-                result = Groq().audio.transcriptions.create(
+                client = Groq(timeout=DEFAULT_TOOL_TIMEOUT_SEC)
+                result = client.audio.transcriptions.create(
                     file=(os.path.basename(file_path), f.read()),
                     model="whisper-large-v3", prompt=VOICE_PROMPT, temperature=0)
             return (result.text or "").strip()
@@ -146,7 +147,8 @@ def _llm_json(messages) -> str:
     if os.getenv("GROQ_API_KEY"):
         try:
             from groq import Groq
-            response = Groq().chat.completions.create(
+            client = Groq(timeout=DEFAULT_LLM_TIMEOUT_SEC)
+            response = client.chat.completions.create(
                 model=os.getenv("SMARTSEMSAR_GROQ_MODEL", "openai/gpt-oss-120b"),
                 messages=messages, response_format={"type": "json_object"}, temperature=0)
             return response.choices[0].message.content

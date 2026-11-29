@@ -74,14 +74,20 @@ def _safe_fallback(schema: Type[SchemaT]) -> SchemaT:
             defaults[name] = _default_for_annotation(field.annotation)
     return schema.model_construct(**defaults)
 
+from backend.schema.contracts import DEFAULT_LLM_TIMEOUT_SEC
+
 class ValidatedStructuredLLM(RunnableSerializable[Any, SchemaT]):
     schema: Type[SchemaT]
     model_name: str = "openai/gpt-oss-20b"
+    timeout: float = DEFAULT_LLM_TIMEOUT_SEC
     _llm: Any = None
 
     def model_post_init(self, __context: Any) -> None:
         if self._llm is None:
-            self._llm = ChatGroq(model_name=self.model_name, temperature=0)
+            try:
+                self._llm = ChatGroq(model_name=self.model_name, temperature=0, timeout=self.timeout)
+            except TypeError:
+                self._llm = ChatGroq(model_name=self.model_name, temperature=0)
 
     def _prompt_text(self, inp: Any) -> str:
         if hasattr(inp, "to_string"):
@@ -125,5 +131,5 @@ class ValidatedStructuredLLM(RunnableSerializable[Any, SchemaT]):
                 return _safe_fallback(self.schema)
 
 
-def structured_llm(schema: Type[SchemaT], model_name: str = "openai/gpt-oss-20b") -> ValidatedStructuredLLM[SchemaT]:
-    return ValidatedStructuredLLM(schema=schema, model_name=model_name)
+def structured_llm(schema: Type[SchemaT],model_name: str = "openai/gpt-oss-20b",timeout: float = DEFAULT_LLM_TIMEOUT_SEC,) -> ValidatedStructuredLLM[SchemaT]:
+    return ValidatedStructuredLLM(schema=schema, model_name=model_name, timeout=timeout)

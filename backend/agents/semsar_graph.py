@@ -1,4 +1,5 @@
 import sqlite3
+from collections import defaultdict
 from pathlib import Path
 
 from langgraph.graph import StateGraph, START, END
@@ -13,17 +14,7 @@ except ImportError:
 from backend.guardrails.pii import install_langsmith_masking
 install_langsmith_masking()      # أرقام التليفونات والأسامي بتتخفي قبل ما أي trace يتبعت لـ LangSmith
 
-# from backend.schema.state import AgentState, PropertyItem
-# from backend.agents.routing_node import supervisor_router_node
-# from backend.agents.intent_detector import detect_intent_node
-# from backend.agents.input_node import input_node
-# from backend.agents.sketch_2D_to_svg_node import sketch_to_svg_node
-# from backend.agents.matching_node import match_properties_node, select_property_node
-# from backend.agents.final_report_node import telegram_report_node
-# from backend.agents.furniture_node import furniture_node
-# from backend.agents.routing_node import routing_node ##
-# from backend.agents.staging_3d_node import staging_3d_node
-from backend.schema.contracts import GraphStateModel
+from backend.schema.contracts import DEFAULT_RECURSION_LIMIT, GraphStateModel
 from backend.schema.node_contracts import (
     guarded_supervisor_router,
     guarded_detect_intent,
@@ -36,10 +27,33 @@ from backend.schema.node_contracts import (
     guarded_furniture,
 )
 
+MAX_STAGING_RETRIES = 2
+_staging_retry_counts: dict[str, int] = defaultdict(int)
+
+
 def _get_field(state, key: str, default=None):
     if isinstance(state, dict):
         return state.get(key, default)
     return getattr(state, key, default)
+
+
+def build_graph_config(thread_id: str, recursion_limit: int = DEFAULT_RECURSION_LIMIT) -> dict:
+    """Build LangGraph runtime config with an explicit bounded recursion_limit."""
+    return {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": max(1, int(recursion_limit)),
+    }
+
+def _route_after_staging(state: GraphStateModel) -> str:
+    step = _get_field(state, "next_step")
+    if step == "retry":
+        sid = str(_get_field(state, "session_id") or "default_session")
+        _staging_retry_counts[sid] += 1
+        if _staging_retry_counts[sid] > MAX_STAGING_RETRIES:
+            return "error"
+        return "retry"
+    return step or "error"
+
 
 builder = StateGraph(GraphStateModel)
 
@@ -54,28 +68,29 @@ builder.add_node("routing", guarded_routing_node)
 builder.add_node("furniture", guarded_furniture)
 builder.add_edge(START, "supervisor_router")
 
+
 def route_macro_intent(state: GraphStateModel) -> str:
     intent = _get_field(state, "macro_intent")
-   
-    if intent== "search_by_reqs":
-        return "user_enter_reqs_in_intent_detector" #intent detector + micro intent= new search
-    
+
+    if intent == "search_by_reqs":
+        return "user_enter_reqs_in_intent_detector"  # intent detector + micro intent= new search
+
     elif intent == "general_browse":
         return "Match_all_properties"
-    
+
     elif intent == "sketch_based_search":
         return "sketch_to_svg"
 
     elif intent == "direct_sketch_staging":
         return "3D design stage"
 
-    elif intent in ["request_sketch_upload"]: #route to S2 or S4
+    elif intent in ["request_sketch_upload"]:  # route to S2 or S4
         # يتوقف الجراف وينتظر رفع الصورة من العميل في الـ UI
         return END
-        
- 
 
- 
+    return END
+
+
 builder.add_conditional_edges(
     "supervisor_router",
     route_macro_intent,
@@ -84,38 +99,38 @@ builder.add_conditional_edges(
         "sketch_to_svg": "sketch_to_svg",
         "Match_all_properties": "match_properties",
         "3D design stage": "staging_3d",
-        END: END
-    }
+        END: END,
+    },
 )
 
 
 def route_micro_intent(state: GraphStateModel) -> str:
-    micro_intent = _get_field(state,"micro_intent")
-    
+    micro_intent = _get_field(state, "micro_intent")
+
     if micro_intent in ["new_search", "modify_search"]:
         print("new search here")
         return "input_reqs"
-        
+
     elif micro_intent == "alternative_search":
         return "Alternate_match"
-        
+
     elif micro_intent in ["property_inquiry", "booking_request", "positive_feedback", "negative_feedback"]:
         print("go to select property node")
         return "select_property"
-        
+
     else:
         return "Match_all_properties"
 
 
 builder.add_conditional_edges(
     "detect_micro_intent",
-    route_micro_intent, 
+    route_micro_intent,
     {
         "input_reqs": "input_extraction",
         "Alternate_match": "match_properties",
         "Match_all_properties": "match_properties",
-        "select_property": "select_property"
-    }
+        "select_property": "select_property",
+    },
 )
 
 builder.add_edge("input_extraction", "match_properties")
@@ -126,7 +141,7 @@ builder.add_edge("staging_3d", "routing")
 
 builder.add_conditional_edges(
     "routing",
-    lambda state: _get_field(state, "next_step"),
+    _route_after_staging,
     {
         "furniture": "furniture",
         "retry": "staging_3d",
@@ -134,7 +149,6 @@ builder.add_conditional_edges(
     },
 )
 builder.add_edge("furniture", END)
-
 
 
 if _HAS_SQLITE_SAVER:

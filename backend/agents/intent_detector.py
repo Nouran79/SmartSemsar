@@ -14,6 +14,7 @@ from langchain_core.prompts import ChatPromptTemplate
 # from langchain_groq import ChatGroq
 
 from dotenv import load_dotenv, find_dotenv
+from backend.schema.contracts import DEFAULT_LLM_TIMEOUT_SEC
 
 # تحميل المفاتيح من ملف .env تلقائياً
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -152,7 +153,7 @@ from backend.agents.structured_llm import structured_llm
 llm = ChatGroq(model_name="openai/gpt-oss-20b", temperature=0)
 # llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0)
 # llm = ChatGroq(model_name="openai/gpt-oss-20b", temperature=0)
-structured_micro_llm = structured_llm(IntentDetection)   # فيه fallback لو الـ tool call رجع فاضي
+structured_micro_llm = structured_llm(IntentDetection, timeout=DEFAULT_LLM_TIMEOUT_SEC) 
 # structured_intent_llm = llm.with_structured_output(IntentDetection)
 
 intent_chain = (

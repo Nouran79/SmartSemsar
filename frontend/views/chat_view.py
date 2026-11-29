@@ -17,17 +17,22 @@ if _UI_DIR not in sys.path:
 from services.telegram_service import (send_property_report, send_telegram_message,
                                        find_chat_by_username, is_telegram_configured)
 from services.property_service import calculate_installments
-from services.google_calendar_service import create_viewing_event
+from services.google_calendar_service import (
+    create_viewing_event,
+    is_google_calendar_configured,
+    is_google_calendar_authenticated,
+    authorize_google_calendar,
+)
 
 import datetime
-
+from backend.agents.semsar_graph import build_graph_config
 from backend.guardrails.input_guard import check_input
 from backend.guardrails.pii import register_name, get_logger
 from backend.guardrails.actions import action_reply
 from backend.guardrails.grounding import DEPOSIT_MONTHS, display_fields, facts, rent_details_text, report_info
 from backend.schema.contracts import SAFE_ARABIC_CONTRACT_REPLY
 from backend.schema.state import ModelState
-
+from backend.guardrails.confirmation import confirmed_create_viewing_event, is_explicit_yes, record_action_execution
 
 load_dotenv(find_dotenv())
 log = get_logger("smartsemsar.chat")       # أي سطر هنا بيتخفي منه التليفونات والأسامي
@@ -269,18 +274,44 @@ def render_payment_details(price, is_rent, prop_info):
     """)
     st.caption("الحساب من غير فوايد؛ خطط التقسيط الفعلية بتختلف من مطور للتاني.")
 
-
 def deliver_booking_report(prop_info):
-    """التقرير بيتبعت بعد الحجز بس ومرة واحدة. لو تليجرام مكانش متربط وقت الحجز، بيتبعت أول ما يتربط"""
+    """التقرير لا يُرسل إلا بعد تأكيد صريح من العميل (من الشات أو من زر التأكيد)."""
     booking = st.session_state.get("booking_data")
     if not booking or booking.get("property_id") != str(prop_info["id"]) or st.session_state.get("report_sent"):
         return
     if not st.session_state.get("telegram_chat_id"):
-        return          # صندوق اليوزر فوق، وأول ما يتربط التقرير بيتبعت
-    ok, msg = send_report_to_telegram(prop_info)
-    st.session_state["report_sent"] = ok
-    (st.success if ok else st.warning)(msg)
+        return
 
+    chat_confirmed = st.session_state.pop("explicit_chat_confirmed_action", None) == "telegram_report"
+
+    with st.container(border=True):
+        st.markdown("**📩 هل تؤكد إرسال تقرير الشقة وتفاصيل الموعد على تليجرام؟**")
+        report_confirm = st.text_input("اكتب «نعم» أو «yes» للتأكيد", key="report_explicit_confirm")
+        btn_clicked = st.button("تأكيد إرسال التقرير على تليجرام", key="btn_confirm_send_report")
+
+        if btn_clicked or chat_confirmed:
+            from backend.guardrails.confirmation import is_explicit_yes, record_action_execution
+
+            effective_confirm = "نعم" if chat_confirmed else report_confirm
+            if not is_explicit_yes(effective_confirm):
+                record_action_execution(
+                    action_name="send_property_report",
+                    session_id=st.session_state.thread_id,
+                    executed=False,
+                    metadata={"reason": "missing_explicit_yes_ui"},
+                )
+                st.warning("⚠️ اكتب «نعم» أو «yes» أولاً لتأكيد إرسال التقرير.")
+                return
+
+            ok, msg = send_report_to_telegram(prop_info)
+            record_action_execution(
+                action_name="send_property_report",
+                session_id=st.session_state.thread_id,
+                executed=ok,
+                metadata={"property_id": str(prop_info["id"])},
+            )
+            st.session_state["report_sent"] = ok
+            (st.success if ok else st.warning)(msg)
 
 def send_report_to_telegram(prop_info):
     """بيبعت تقرير الشقة (ومعاه ميعاد المعاينة لو اتحجز) لتليجرام العميل. بيرجع (نجح؟, رسالة للعرض)"""
@@ -427,7 +458,7 @@ def render_chat_flow():
     if "show_checkout_page" not in st.session_state:
         st.session_state.show_checkout_page = False
 
-    config = {"configurable": {"thread_id": st.session_state.thread_id}}
+    config = build_graph_config(st.session_state.thread_id)
 
     # قراءة الحالة المحفوظة في SQLite قبل رسم السايدبار
     current_state = the_Orchestrator.get_state(config)
@@ -529,6 +560,21 @@ def render_chat_flow():
     if submit_button and user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
         st.session_state.show_checkout_page = False
+        if st.session_state.get("awaiting_chat_confirmation") in ("booking", "telegram_report"):
+            pending_action = st.session_state.get("awaiting_chat_confirmation")
+            if not is_explicit_yes(user_query):
+                msg = "⚠️ لازم تأكدي الأول بكتابة «نعم» أو «yes» في الشات عشان نكمل التنفيذ."
+                st.session_state.messages.append({"role": "assistant", "content": msg})
+                st.session_state.show_checkout_page = True
+                st.rerun()
+
+            st.session_state["explicit_chat_confirmed_action"] = pending_action
+            st.session_state["awaiting_chat_confirmation"] = None
+            st.session_state.show_checkout_page = True
+            msg = "✅ تم تسجيل تأكيدك، جاري إتمام العملية..."
+            st.session_state.messages.append({"role": "assistant", "content": msg})
+            st.rerun()
+
 
         # Guardrail: هجوم أو طلب بيانات عميل تاني أو كلام برّه العقارات بيترد عليه من غير ما يوصل للجراف.
         # وقت ما البوت مستني رد على سؤال ("إيجار ولا تمليك؟")، الردود القصيرة بتعدي على القواعد بس
@@ -673,7 +719,30 @@ def render_chat_flow():
 
         with col_btn2:
             if st.button("2- حجز موعد معاينة", use_container_width=True):
-                st.session_state["show_booking_form"] = not st.session_state.get("show_booking_form", False)
+                cal_ok, cal_reason = is_google_calendar_configured()
+                cal_auth = is_google_calendar_authenticated()
+                if not cal_ok or not cal_auth:
+                    st.session_state["calendar_needs_link"] = True
+                    st.session_state["show_booking_form"] = False
+                    chat_msg = "⚠️ تقويم Google Calendar مش مربوط بحسابك لسه. لازم تربطي الحساب الأول قبل حجز الموعد."
+                    st.session_state.messages.append({"role": "assistant", "content": chat_msg})
+                else:
+                    st.session_state["calendar_needs_link"] = False
+                    st.session_state["show_booking_form"] = not st.session_state.get("show_booking_form", False)
+
+        if st.session_state.get("calendar_needs_link"):
+            with st.container(border=True):
+                st.warning("⚠️ يلزم ربط حساب Google Calendar أولاً قبل تحديد موعد المعاينة.")
+                if st.button("🔗 ربط حساب Google Calendar الآن", key="btn_link_gcal"):
+                    ok_auth, auth_msg = authorize_google_calendar(interactive=True)
+                    if ok_auth:
+                        st.success(f"✅ {auth_msg}")
+                        st.session_state["calendar_needs_link"] = False
+                        st.session_state["show_booking_form"] = True
+                        st.session_state.messages.append({"role": "assistant", "content": "✅ تم ربط Google Calendar بنجاح. تقدري دلوقتي تحددي الموعد وتأكدي بـ «نعم»."})
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {auth_msg}")
 
         if st.session_state.get("show_booking_form", False):
             st.markdown("---")
@@ -688,40 +757,72 @@ def render_chat_flow():
             cust_name = st.text_input("اسم العميل", value=st.session_state.get("customer_name", ""))
             cust_phone = st.text_input("رقم الهاتف", value="01000000000")
             booking_notes = st.text_area("ملاحظات إضافية للمعاينة", value="معاينة الشقة مع السمسار")
+            booking_confirm = st.text_input(
+                "لتأكيد الحجز نهائياً اكتب «نعم» أو «yes» (أو اكتبيها في الشات)",
+                placeholder="نعم",
+                key="booking_explicit_confirm",
+            )
 
-            if st.button("تأكيد الحجز والإضافة للتقويم 🚀", type="primary"):
-                if cust_name.strip():
-                    st.session_state["customer_name"] = cust_name.strip()
-                register_name(cust_name)
-                with st.spinner("جاري إنشاء الموعد على Google Calendar..."):
-                    res = create_viewing_event(
-                        property_info=prop_info,
-                        customer_name=cust_name,
-                        customer_phone=cust_phone,
-                        appointment_date=booking_date.isoformat(),
-                        appointment_time=booking_time.strftime("%H:%M"),
-                        notes=booking_notes
-                    )
+            chat_confirmed = st.session_state.pop("explicit_chat_confirmed_action", None) == "booking"
+            effective_confirm = "نعم" if chat_confirmed else booking_confirm
 
-                    if res.get("success") is True:
-                        st.success(action_reply("booking", res))
-                        if res.get("html_link"):
-                            st.markdown(f"[🔗 عرض الموعد في تقويم جوجل]({res.get('html_link')})")
+            if st.button("تأكيد الحجز والإضافة للتقويم 🚀", type="primary") or chat_confirmed:
+                if not is_explicit_yes(effective_confirm):
+                    st.session_state["awaiting_chat_confirmation"] = "booking"
+                    warn_txt = "⚠️ لازم تأكدي حجز الموعد الأول بكتابة «نعم» أو «yes» في الشات أو في خانة التأكيد قبل الإضافة للتقويم."
+                    st.warning(warn_txt)
+                    st.session_state.messages.append({"role": "assistant", "content": warn_txt})
+                else:
+                    if not is_google_calendar_authenticated():
+                        st.session_state["calendar_needs_link"] = True
                         st.session_state["show_booking_form"] = False
-
-                        st.session_state["booking_data"] = {
-                            "property_id": str(propID),
-                            "date": booking_date.isoformat(),
-                            "time": booking_time.strftime("%H:%M"),
-                            "status": "confirmed",
-                            "calendar_event_id": res.get("event_id"),
-                            "calendar_link": res.get("html_link"),
-                            "notes": booking_notes,
-                        }
-                        st.session_state["report_sent"] = False
-                        deliver_booking_report(prop_info)
+                        link_txt = "⚠️ حساب Google Calendar غير مربوط؛ اربطي الحساب الأول لإتمام الحجز."
+                        st.error(link_txt)
+                        st.session_state.messages.append({"role": "assistant", "content": link_txt})
                     else:
-                        st.error(action_reply("booking", res))
+                        if cust_name.strip():
+                            st.session_state["customer_name"] = cust_name.strip()
+                        register_name(cust_name)
+                        with st.spinner("جاري إنشاء الموعد على Google Calendar..."):
+                            res = confirmed_create_viewing_event(
+                                create_event_fn=create_viewing_event,
+                                confirmation_reply=effective_confirm,
+                                session_id=st.session_state.thread_id,
+                                property_info=prop_info,
+                                customer_name=cust_name,
+                                customer_phone=cust_phone,
+                                appointment_date=booking_date.isoformat(),
+                                appointment_time=booking_time.strftime("%H:%M"),
+                                notes=booking_notes,
+                            )
+
+                            if res.get("success") is True:
+                                ok_msg = action_reply("booking", res)
+                                st.success(ok_msg)
+                                st.session_state.messages.append({"role": "assistant", "content": ok_msg})
+                                if res.get("html_link"):
+                                    st.markdown(f"[🔗 عرض الموعد في تقويم جوجل]({res.get('html_link')})")
+                                st.session_state["show_booking_form"] = False
+
+                                st.session_state["booking_data"] = {
+                                    "property_id": str(propID),
+                                    "date": booking_date.isoformat(),
+                                    "time": booking_time.strftime("%H:%M"),
+                                    "status": "confirmed",
+                                    "calendar_event_id": res.get("event_id"),
+                                    "calendar_link": res.get("html_link"),
+                                    "notes": booking_notes,
+                                }
+                                st.session_state["report_sent"] = False
+                                st.session_state["awaiting_chat_confirmation"] = "telegram_report"
+                                st.session_state.messages.append({
+                                    "role": "assistant",
+                                    "content": "📩 تم تسجيل الموعد. هل تؤكدي إرسال تقرير الشقة وتفاصيل الموعد على تليجرام؟ اكتبي «نعم» أو «yes».",
+                                })
+                            else:
+                                err_msg = res.get("error") or action_reply("booking", res)
+                                st.error(err_msg)
+                                st.session_state.messages.append({"role": "assistant", "content": f"❌ {err_msg}"})
 
         if st.session_state.get("show_installment_plan", False):
             st.markdown("---")
