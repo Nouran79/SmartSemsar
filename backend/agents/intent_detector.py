@@ -209,8 +209,13 @@ def detect_intent(conversation: str) -> Dict[str, Any]:
         detected_intent = "unknown"
         result_dict["intent"] = "unknown"
     
-    confidence = float(result_dict.get("confidence", 0.0))
-    
+    raw_conf = result_dict.get("confidence", 0.0)
+    try:
+        confidence = float(raw_conf)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    if confidence != confidence:  # NaN guard
+        confidence = 0.0
     confidence = max(0.0, min(1.0, confidence))
     
     result_dict["confidence"] = confidence
@@ -247,7 +252,7 @@ def detect_intent_node(state: AgentState) -> Dict[str, Any]:
     intent_res = detect_intent(user_query)
 
     print(f"🎯 Detected Intent: {intent_res['intent']} (Confidence: {intent_res['confidence']})")
-    safe_print(f"💡 Reason: {intent_res['reason']}")
+    safe_print(f"💡 Reason: {intent_res.get('reason') or 'Fallback / no reason provided'}")
     
     return {
         "micro_intent": intent_res["intent"],

@@ -25,6 +25,9 @@ from backend.guardrails.input_guard import check_input
 from backend.guardrails.pii import register_name, get_logger
 from backend.guardrails.actions import action_reply
 from backend.guardrails.grounding import DEPOSIT_MONTHS, display_fields, facts, rent_details_text, report_info
+from backend.schema.contracts import SAFE_ARABIC_CONTRACT_REPLY
+from backend.schema.state import ModelState
+
 
 load_dotenv(find_dotenv())
 log = get_logger("smartsemsar.chat")       # أي سطر هنا بيتخفي منه التليفونات والأسامي
@@ -32,12 +35,18 @@ log = get_logger("smartsemsar.chat")       # أي سطر هنا بيتخفي م�
 # --- صفحة الفرش بعفش المستخدم (Furniture_multi_photo_edit.py) ---
 import socket
 import subprocess
-import time
+import functools
+import http.server
+import threading
+from urllib.parse import quote
 from pathlib import Path
 
 FURNISH_SCRIPT = Path(__file__).resolve().parents[2] / "Furniture_multi_photo_edit.py"
 FURNISH_PORT = int(os.environ.get("SMARTSEMSAR_FURNISH_PORT", "7861"))
 FURNISH_URL = f"http://127.0.0.1:{FURNISH_PORT}"
+import json
+
+CHAT_HISTORY_PATH = Path(__file__).resolve().parents[2] / "data" / "checkpoints" / "chat_history.json"
 
 
 def prop_field(prop, *names, default=None):
@@ -50,11 +59,6 @@ def prop_field(prop, *names, default=None):
 
 
 # --- الجولات الـ 3D بتتعرض من سيرفر صغير، فالصفحة (لحد 6 ميجا) مش بتتبعت للمتصفح مع كل ضغطة ---
-import functools
-import http.server
-import threading
-from urllib.parse import quote
-
 MODELS_DIR = Path(__file__).resolve().parents[2] / "data" / "models"
 MODELS_PORT = int(os.environ.get("SMARTSEMSAR_MODELS_PORT", "7862"))
 VOICE_DIR = Path(__file__).resolve().parents[2] / "data" / "raw_calls"     # تسجيلات المستخدم من الشات
@@ -99,12 +103,13 @@ def start_furnish_app():
     proc = st.session_state.get("furnish_proc")
     if proc is not None and proc.poll() is None:      # لسه بتقوم
         return
-    log = FURNISH_SCRIPT.parent / "out" / "_furnish_app.log"
-    log.parent.mkdir(exist_ok=True)
+    log_file = FURNISH_SCRIPT.parent / "out" / "_furnish_app.log"
+    log_file.parent.mkdir(exist_ok=True)
     st.session_state["furnish_proc"] = subprocess.Popen(
         [sys.executable, str(FURNISH_SCRIPT), "--from-app"], cwd=FURNISH_SCRIPT.parent,
-        stdout=open(log, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
+        stdout=open(log_file, "w", encoding="utf-8"), stderr=subprocess.STDOUT,
         env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
 
 def open_property_3d(orchestrator, config, property_id):
     """زرار "معاينة ثلاثية الأبعاد": لو الجراف واقف مستني اختيار (select_property) نكمله بالـ id،
@@ -133,7 +138,9 @@ DEAL_NOTES = {  # الملحوظة بتتبني من اللي في الداتا 
 
 
 def results_reply(values):
-    """رد البوت بعد البحث بدل "تم تنفيذ الطلب بنجاح": عدد النتايج، أو ليه مفيش"""
+    """رد البوت بعد البحث: لو في رد آمن أو fallback نعرضه مباشرة، وإلا نعرض ملخص النتايج"""
+    if values.get("error_message"):
+        return values.get("agent_response") or SAFE_ARABIC_CONTRACT_REPLY
     if values.get("macro_intent") == "general_browse":
         return "دي كل الشقق المتاحة عندنا 👇 دوس «معاينة ثلاثية الأبعاد» على اللي تعجبك."
     found = values.get("top_properties") or []
@@ -161,6 +168,39 @@ def results_reply(values):
     wanted = f" ({'، '.join(asked)})" if asked else ""
     return (f"للأسف مفيش شقة بتحقق كل طلباتك{wanted}. "
             "جرّب تغيّر حاجة واحدة، زي المساحة أو الميزانية أو المنطقة.")
+
+def _load_thread_messages(thread_id: str):
+    if not thread_id or not CHAT_HISTORY_PATH.exists():
+        return []
+    try:
+        data = json.loads(CHAT_HISTORY_PATH.read_text(encoding="utf-8"))
+        msgs = data.get(thread_id, [])
+        return msgs if isinstance(msgs, list) else []
+    except Exception:
+        return []
+
+
+def _save_thread_messages(thread_id: str, messages: list):
+    if not thread_id:
+        return
+    try:
+        CHAT_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if CHAT_HISTORY_PATH.exists():
+            data = json.loads(CHAT_HISTORY_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        data[thread_id] = messages
+        CHAT_HISTORY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as ex:
+        log.error("Failed to persist chat history: %s", ex)
+
+
+def _append_chat_message(thread_id: str, role: str, content: str):
+    if not content:
+        return
+    st.session_state.messages.append({"role": role, "content": content})
+    _save_thread_messages(thread_id, st.session_state.messages)
 
 
 def render_telegram_link():
@@ -228,7 +268,6 @@ def render_payment_details(price, is_rent, prop_info):
     - **القسط الشهري (على {months} شهر):** EGP {plan['monthly_installment']:,.0f} / شهرياً
     """)
     st.caption("الحساب من غير فوايد؛ خطط التقسيط الفعلية بتختلف من مطور للتاني.")
-
 
 
 def deliver_booking_report(prop_info):
@@ -368,14 +407,19 @@ def render_chat_flow():
     try:
         the_Orchestrator = load_orchestrator()
     except Exception as e:
-        st.error(f"❌ خطأ في تحميل الجراف أو موديلات الباك إند: {e}")
+        log.error("Failed to load orchestrator: %s", e)
+        st.markdown(SAFE_ARABIC_CONTRACT_REPLY)
         st.stop()
 
+    # تثبيت thread_id في الـ URL عشان الجلسة ترجع من SQLite بعد أي restart أو refresh
+    url_tid = st.query_params.get("thread_id")
     if "thread_id" not in st.session_state:
-        st.session_state.thread_id = str(uuid.uuid4())
+        st.session_state.thread_id = url_tid if url_tid else str(uuid.uuid4())
+    if st.query_params.get("thread_id") != st.session_state.thread_id:
+        st.query_params["thread_id"] = st.session_state.thread_id
 
     if "messages" not in st.session_state:
-        st.session_state.messages = []
+        st.session_state.messages = _load_thread_messages(st.session_state.thread_id)
 
     if "browse_page" not in st.session_state:
         st.session_state.browse_page = 0
@@ -384,6 +428,23 @@ def render_chat_flow():
         st.session_state.show_checkout_page = False
 
     config = {"configurable": {"thread_id": st.session_state.thread_id}}
+
+    # قراءة الحالة المحفوظة في SQLite قبل رسم السايدبار
+    current_state = the_Orchestrator.get_state(config)
+    graph_values = current_state.values if hasattr(current_state, "values") else {}
+    macro_intent = graph_values.get("macro_intent", None)
+
+    # لو السيرفر اتقفل واتفتح تاني، نستعيد رسالة تلخيص من الـ checkpoint المحفوظ
+    if not st.session_state.messages and graph_values and not st.session_state.get("_restored_notice"):
+        st.session_state["_restored_notice"] = True
+        if current_state.tasks and any(task.interrupts for task in current_state.tasks):
+            interrupt_payload = current_state.tasks[0].interrupts[0].value
+            if isinstance(interrupt_payload, dict) and interrupt_payload.get("message"):
+                st.session_state.messages.append({"role": "assistant", "content": interrupt_payload["message"]})
+            elif isinstance(interrupt_payload, str) and interrupt_payload:
+                st.session_state.messages.append({"role": "assistant", "content": interrupt_payload})
+        elif graph_values.get("top_properties") or graph_values.get("macro_intent") == "general_browse":
+            st.session_state.messages.append({"role": "assistant", "content": results_reply(graph_values)})
 
     # ==================== 📱 الـ SIDEBAR ====================
     with st.sidebar:
@@ -409,10 +470,13 @@ def render_chat_flow():
                     }
                     </style>
                 """, unsafe_allow_html=True)
-            
+
                 if st.button("➕", help="بحث عقاري جديد", type="primary"):
+                    new_tid = str(uuid.uuid4())
                     st.session_state.messages = []
-                    st.session_state.thread_id = str(uuid.uuid4())
+                    st.session_state.thread_id = new_tid
+                    st.query_params["thread_id"] = new_tid
+                    st.session_state.pop("_restored_notice", None)
                     st.session_state.browse_page = 0
                     st.session_state.show_checkout_page = False
                     st.session_state.pop("selected_property_id", None)
@@ -454,17 +518,14 @@ def render_chat_flow():
                 voice_text = transcribe_voice_note(str(voice_path))
             except Exception as ex:
                 voice_text = ""
-                st.error(f"❌ تعذر تحويل التسجيل لنص: {ex}")
+                log.error("Voice transcription failed: %s", ex)
+                st.session_state.messages.append({"role": "assistant", "content": SAFE_ARABIC_CONTRACT_REPLY})
         if voice_text:
             user_query, submit_button = voice_text, True
         else:
             st.warning("⚠️ مسمعناش كلام واضح في التسجيل، جرّب تاني.")
 
     # ==================== 🖥️ MAIN AREA ====================
-    current_state = the_Orchestrator.get_state(config)
-    graph_values = current_state.values if hasattr(current_state, "values") else {}
-    macro_intent = graph_values.get("macro_intent", None)
-
     if submit_button and user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
         st.session_state.show_checkout_page = False
@@ -493,27 +554,30 @@ def render_chat_flow():
                 from langchain_core.tracers.context import collect_runs
 
                 with collect_runs() as cb:
-                    for event in the_Orchestrator.stream(execution_input, config=config):
+                    for _ in the_Orchestrator.stream(execution_input, config=config):
                         pass
-                    
+
                     # طباعة رابط الـ Trace في التيرمنال فوراً
                     if cb.traced_runs:
                         for run in cb.traced_runs:
-                            # استخدام الرابط العام المباشر لمنصة LangSmith مع الـ Run ID
                             trace_url = f"https://smith.langchain.com/runs/{run.id}"
                             print(f"🔗 LangSmith Trace Link: {trace_url}")
+
                 updated_state = the_Orchestrator.get_state(config)
                 if updated_state.tasks and any(task.interrupts for task in updated_state.tasks):
                     interrupt_payload = updated_state.tasks[0].interrupts[0].value
                     if not (isinstance(interrupt_payload, dict) and interrupt_payload.get("type") in ["property_selection", "general_browse"]):
                         interrupt_msg = str(interrupt_payload) if not isinstance(interrupt_payload, dict) else interrupt_payload.get("message", "")
-                        st.session_state.messages.append({"role": "assistant", "content": interrupt_msg})
+                        if interrupt_msg:
+                            st.session_state.messages.append({"role": "assistant", "content": interrupt_msg})
                 else:
                     st.session_state.messages.append({"role": "assistant", "content": results_reply(updated_state.values)})
-                
+
                 st.rerun()
             except Exception as ex:
-                st.error(f"❌ حدث خطأ: {ex}")
+                log.error("Orchestrator stream error: %s", ex)
+                st.session_state.messages.append({"role": "assistant", "content": SAFE_ARABIC_CONTRACT_REPLY})
+                st.rerun()
 
     def extract_all_properties():
         if current_state.tasks and any(task.interrupts for task in current_state.tasks):
@@ -542,11 +606,11 @@ def render_chat_flow():
     interrupt_value = current_state.tasks[0].interrupts[0].value if has_interrupt else None
     waiting_for_answer = has_interrupt and not (isinstance(interrupt_value, dict) and interrupt_value.get("properties"))
     model_state = graph_values.get("model_state")
-    
+
     propID = (
-        graph_values.get("selected_property_id") or 
-        graph_values.get("property_id") or 
-        graph_values.get("current_property_id") or 
+        graph_values.get("selected_property_id") or
+        graph_values.get("property_id") or
+        graph_values.get("current_property_id") or
         st.session_state.get("selected_property_id")
     )
 
@@ -556,16 +620,14 @@ def render_chat_flow():
     if st.session_state.get("show_checkout_page", False):
         st.markdown("## 📋 إكمال عملية الحجز والمعاينة")
         st.markdown("---")
-        
-        # استخراج بيانات الشقة الحالية لعرضها
+
         current_prop = None
         for p in all_props:
             p_id = prop_field(p, 'property_id', 'id')
             if str(p_id) == str(propID):
                 current_prop = p
                 break
-        
-        # Grounded replies: كل قيمة من سجل الشقة. مفيش قيم افتراضية مخترعة: لو الشقة مش لاقيينها منعرضش كارت
+
         if current_prop is None:
             st.warning("⚠️ مش لاقي بيانات الشقة دي. ارجع للنتايج واختار شقة تانية.")
             back_from_checkout_button()
@@ -573,12 +635,10 @@ def render_chat_flow():
         card = display_fields(current_prop)
         p_price = facts(current_prop)["price"]
 
-        # إيجار ولا تمليك: زي ما العميل قال؛ ولو مقالش، إيجار (كل الشقق اللي في الداتا إيجار)
         deal_type = getattr(graph_values.get("customer_reqs"), "deal_type", None)
         is_rent = deal_type != "buy"
         price_label = "الإيجار الشهري" if is_rent else "السعر الإجمالي"
 
-        # صندوق بيانات الشقة
         st.markdown(f"""
             <div style="
                 background: #ffffff;
@@ -600,12 +660,10 @@ def render_chat_flow():
             return
         prop_info = report_info(current_prop, is_rent, DEPOSIT_MONTHS)
 
-        # ---- ربط تليجرام: المستخدم بيفتح البوت ويدوس Start، وإحنا بناخد الـ chat id من تليجرام نفسه ----
         render_telegram_link()
-        deliver_booking_report(prop_info)      # لو حجز قبل ما يربط، التقرير بيتبعت أول ما يربط
+        deliver_booking_report(prop_info)
 
         st.markdown("### اختر الإجراء المطلوب:")
-
 
         col_btn1, col_btn2 = st.columns(2)
 
@@ -620,13 +678,13 @@ def render_chat_flow():
         if st.session_state.get("show_booking_form", False):
             st.markdown("---")
             st.markdown("### 📅 تحديد موعد المعاينة على Google Calendar")
-            
+
             col_date, col_time = st.columns(2)
             with col_date:
                 booking_date = st.date_input("اختر تاريخ المعاينة", min_value=datetime.date.today())
             with col_time:
                 booking_time = st.time_input("اختر وقت المعاينة", value=datetime.time(14, 0))
-                
+
             cust_name = st.text_input("اسم العميل", value=st.session_state.get("customer_name", ""))
             cust_phone = st.text_input("رقم الهاتف", value="01000000000")
             booking_notes = st.text_area("ملاحظات إضافية للمعاينة", value="معاينة الشقة مع السمسار")
@@ -634,9 +692,8 @@ def render_chat_flow():
             if st.button("تأكيد الحجز والإضافة للتقويم 🚀", type="primary"):
                 if cust_name.strip():
                     st.session_state["customer_name"] = cust_name.strip()
-                register_name(cust_name)            # الاسم بيتخفي من الـ logs والـ traces
+                register_name(cust_name)
                 with st.spinner("جاري إنشاء الموعد على Google Calendar..."):
-                    # استدعاء دالة الكاليندر الحقيقية
                     res = create_viewing_event(
                         property_info=prop_info,
                         customer_name=cust_name,
@@ -652,7 +709,6 @@ def render_chat_flow():
                             st.markdown(f"[🔗 عرض الموعد في تقويم جوجل]({res.get('html_link')})")
                         st.session_state["show_booking_form"] = False
 
-                        # العميل خلص: التقرير (ومعاه ميعاد المعاينة) بيتبعت لتليجرام لوحده
                         st.session_state["booking_data"] = {
                             "property_id": str(propID),
                             "date": booking_date.isoformat(),
@@ -666,7 +722,7 @@ def render_chat_flow():
                         deliver_booking_report(prop_info)
                     else:
                         st.error(action_reply("booking", res))
-        # الإيجار: الإيجار الشهري والتأمين وأول دفعة. التمليك: مقدم ثابت والعميل بيختار مدة التقسيط
+
         if st.session_state.get("show_installment_plan", False):
             st.markdown("---")
             render_payment_details(p_price, is_rent, prop_info)
@@ -674,15 +730,13 @@ def render_chat_flow():
         back_from_checkout_button()
 
     # ----------------------------------------------------
-    # صفحة الفرش بعفش العميل (Furniture_multi_photo_edit.py) جوه نفس الصفحة، وزرار يرجع للمعاينة والحجز
+    # صفحة الفرش بعفش العميل (Furniture_multi_photo_edit.py)
     # ----------------------------------------------------
     elif st.session_state.get("show_furnish_page") and model_state and getattr(model_state, "status", None) == "ready":
-        # أدوات الفرش محتاجة مساحة أعرض من باقي الصفحات
         st.markdown("<style>.block-container, [data-testid='stMainBlockContainer'] {max-width: 1200px;}</style>",
                     unsafe_allow_html=True)
 
         def furnish_nav(where):
-            """زرار الرجوع لصفحة المعاينة (فيها باقي الزراير) وزرار الحجز على طول"""
             col_back, col_book = st.columns(2)
             with col_back:
                 if st.button("⬅️ رجوع للمعاينة والحجز", key=f"furnish_back_{where}", use_container_width=True):
@@ -705,7 +759,6 @@ def render_chat_flow():
                         break
                     time.sleep(1)
         if furnish_app_ready():
-            # visit = محادثة البحث دي: صفحة الفرش بتبدأ فاضية لكل زيارة جديدة، ولو رجع ودخل تاني شغله بيفضل
             st.components.v1.iframe(f"{FURNISH_URL}/?property_id={propID}&visit={st.session_state.thread_id}",
                                     height=1400, scrolling=True)
         else:
@@ -720,7 +773,7 @@ def render_chat_flow():
     elif model_state and getattr(model_state, "status", None) == "ready":
         walkthrough_path = getattr(model_state, "walkthrough_path", None)
         glb_path = getattr(model_state, "glb_path", None)
-        
+
         if walkthrough_path and os.path.exists(walkthrough_path):
             try:
                 url = walkthrough_url(walkthrough_path)
@@ -730,8 +783,9 @@ def render_chat_flow():
                     with open(walkthrough_path, "r", encoding="utf-8") as f:
                         st.components.v1.html(f.read(), height=600, scrolling=True)
             except Exception as e:
-                st.error(f"❌ تعذر العرض: {e}")
-                
+                log.error("3D walkthrough render error: %s", e)
+                st.markdown(SAFE_ARABIC_CONTRACT_REPLY)
+
         if glb_path and os.path.exists(glb_path):
             with open(glb_path, "rb") as file_to_download:
                 st.download_button(
@@ -742,29 +796,27 @@ def render_chat_flow():
                 )
 
         st.markdown("---")
-        
-        # الأزرار الأربعة تحت الـ 3D Staging
+
         col_rep, col_furnish, col_checkout, col_back_prop = st.columns(4)
-        
+
         with col_rep:
             if st.button("عرض التقرير", use_container_width=True, type="primary"):
                 st.session_state["current_page"] = "Report"
                 st.info("صفحة التقرير قيد التجهيز، ترقبها قريباً!")
-                
+
         with col_furnish:
-            start_furnish_app()      # بتبدأ تقوم في الخلفية أول ما الـ 3D يظهر
+            start_furnish_app()
             if st.button("فرش ومعاينة", use_container_width=True, type="primary"):
-                st.session_state["show_furnish_page"] = True      # بتفتح جوه نفس الصفحة مش في تاب جديد
+                st.session_state["show_furnish_page"] = True
                 st.rerun()
 
         with col_checkout:
             if st.button("اكمال العملية", use_container_width=True, type="primary"):
                 st.session_state.show_checkout_page = True
                 st.rerun()
-        
+
         with col_back_prop:
             if st.button("اختيار شقة أخرى", use_container_width=True):
-                # 1. إجبار الواجهة على الخروج من وضع الـ 3D والـ Checkout
                 st.session_state.pop("selected_property_id", None)
                 st.session_state.pop("show_furnish_page", None)
                 st.session_state.show_checkout_page = False
@@ -773,13 +825,14 @@ def render_chat_flow():
                 st.session_state["force_property_selection"] = True
                 try:
                     the_Orchestrator.update_state(config, {
-                        "model_state": None,
+                        "model_state": ModelState(),
                         "selected_property_id": None,
                         "micro_intent": "property_selection"
                     })
-                except Exception:
-                    pass
-                
+                except Exception as ex:
+                    log.error("Failed to reset 3D state on property switch: %s", ex)
+                    st.session_state.messages.append({"role": "assistant", "content": SAFE_ARABIC_CONTRACT_REPLY})
+
                 st.rerun()
 
     # ----------------------------------------------------
@@ -793,7 +846,7 @@ def render_chat_flow():
         if all_props:
             for idx, prop in enumerate(all_props):
                 p_id = prop_field(prop, 'property_id', 'id', default=idx)
-                card = display_fields(prop)        # من سجل الشقة بس، و escaped (نص الإعلان مش HTML)
+                card = display_fields(prop)
 
                 st.markdown(f"""
                     <div style="
@@ -820,18 +873,20 @@ def render_chat_flow():
                         </div>
                     </div>
                 """, unsafe_allow_html=True)
-                
+
                 col_space, col_btn = st.columns([4, 1])
                 with col_btn:
                     if st.button("معاينة ثلاثية الأبعاد", key=f"sel_prop_{p_id}_{idx}", use_container_width=True):
                         st.session_state["selected_property_id"] = p_id
-                        
+
                         with st.spinner("جاري معالجة الاختيار وتوليد نموذج الـ 3D..."):
                             try:
                                 open_property_3d(the_Orchestrator, config, p_id)
                                 st.rerun()
                             except Exception as ex:
-                                st.error(f"❌ حدث خطأ: {ex}")
+                                log.error("open_property_3d error: %s", ex)
+                                st.session_state.messages.append({"role": "assistant", "content": SAFE_ARABIC_CONTRACT_REPLY})
+                                st.rerun()
 
     # ----------------------------------------------------
     # 3. حالة الـ General Browse
@@ -850,7 +905,7 @@ def render_chat_flow():
             for idx, prop in enumerate(current_page_props):
                 global_idx = start_idx + idx
                 p_id = prop_field(prop, 'property_id', 'id', default=global_idx)
-                card = display_fields(prop)        # من سجل الشقة بس، و escaped (نص الإعلان مش HTML)
+                card = display_fields(prop)
 
                 st.markdown(f"""
                     <div style="
@@ -877,7 +932,7 @@ def render_chat_flow():
                         </div>
                     </div>
                 """, unsafe_allow_html=True)
-                
+
                 col_space, col_btn = st.columns([4, 1])
                 with col_btn:
                     if st.button("معاينة ثلاثية الأبعاد", key=f"gb_p_{global_idx}", use_container_width=True):
@@ -887,7 +942,9 @@ def render_chat_flow():
                                 open_property_3d(the_Orchestrator, config, p_id)
                                 st.rerun()
                             except Exception as ex:
-                                st.error(f"❌ حدث خطأ: {ex}")
+                                log.error("general_browse open_property_3d error: %s", ex)
+                                st.session_state.messages.append({"role": "assistant", "content": SAFE_ARABIC_CONTRACT_REPLY})
+                                st.rerun()
 
             if total_pages > 1:
                 st.markdown("---")
@@ -914,7 +971,7 @@ def render_chat_flow():
             st.markdown("#")
         with col2:
             st.title("Smart Semsar AI")
-        
+
         st.markdown("""
         ### مرحبًا بك في منصة سمسار الذكية 🌟
         منصتك الذكية للبحث عن العقار المناسب ومعاينته تفاعلياً بتقنيات الـ 3D. 

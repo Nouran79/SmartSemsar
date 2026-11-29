@@ -127,11 +127,9 @@ def apply_node_contract(contract: NodeContract):
             full_dump = state_model.model_dump()
             restricted_view: Dict[str, Any] = {}
             for field_name in contract.reads:
-                if field_name in full_dump:
-                    restricted_view[field_name] = full_dump[field_name]
-                elif hasattr(state_model, field_name):
+                if hasattr(state_model, field_name):
                     restricted_view[field_name] = getattr(state_model, field_name)
-
+                    
             try:
                 raw_updates = node_fn(restricted_view)
             except Exception as exc:
