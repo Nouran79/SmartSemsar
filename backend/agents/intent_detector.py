@@ -6,12 +6,8 @@ from backend.guardrails.pii import safe_print
 import json
 import re
 from pathlib import Path
-# from langchain_google_genai import ChatGoogleGenerativeAI
-import re
 from typing import Dict, Any, Set
-# from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
-# from langchain_groq import ChatGroq
 
 from dotenv import load_dotenv, find_dotenv
 from backend.schema.contracts import DEFAULT_LLM_TIMEOUT_SEC
@@ -20,8 +16,20 @@ from backend.schema.contracts import DEFAULT_LLM_TIMEOUT_SEC
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env")
 
+EDIT_MARKERS = (
+    "خلي", "غير", "عدل", "قلل", "زود", "بدل", "بلاش", "مش عايز",
+    "الميزانية بقت", "ارخص", "أرخص", "اغلى", "أغلى", "اكبر", "أكبر",
+    "اصغر", "أصغر", "khali", "ghayar", "zawed", "ar5as",
+)
+
+
+def _looks_like_modification(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return any(m in t for m in EDIT_MARKERS)
+
+
 class IntentDetection(BaseModel):
-    
+
     intent: str = Field(
         description=(
             "The detected customer intent. "
@@ -32,13 +40,13 @@ class IntentDetection(BaseModel):
             "general_question, unknown."
         )
     )
-    
+
     confidence: float = Field(
         description=(
             "Confidence score between 0 and 1."
         )
     )
-    
+
     reason: str = Field(
         description=(
             "Short explanation for why this intent "
@@ -56,24 +64,33 @@ intent_prompt = """
         You MUST choose exactly one of these intents:
 
             1. new_search
-                The customer wants to start a new search for properties.
+                The customer wants to start a fresh search from scratch with new requirements.
+                Examples:
+                - بدور على شقة 3 غرف في التجمع
+                - عايز شقة في زايد بحدود 5 مليون
+                - ابحث عن فيلا للبيع في الشيخ زايد
+                - 3ayez sha2a fi maadi
 
             2. modify_search
-                The customer wants to change an existing search requirement.
+                The customer wants to update, change, replace, or adjust one or more existing search requirements (location, budget, bedrooms, area, property_type, deal_type, finishes).
                 Examples:
                 - عايز حاجة اكبر
                 - عايز سعر اقل
                 - عايز عدد غرف اكتر
-                - مش عايز القاهرة الجديدة
+                - مش عايز القاهرة الجديدة / لا بلاش التجمع / خليها الشيخ زايد
+                - خليها 3 غرف / غيرها لـ 4 غرف
+                - الميزانية بقت 4 مليون / خلي الميزانية 3 مليون
                 - عايزها تشطيب كامل
+                - khali el bedrooms 3 / ghayar el makan le zayed / ar5as
 
             3. alternative_search
-                The customer wants to see OTHER / DIFFERENT property options.
+                The customer wants to see OTHER / DIFFERENT property options without specifying a change to their criteria.
                 Examples:
                 - عايز اشوف شقق تانية
                 - وريني حاجة تانية
                 - عندك بدائل؟
                 - ممكن اشوف اختيارات تانية؟
+                - في حاجة غير دول؟
 
             4. positive_feedback
                 The customer expresses satisfaction or approval
@@ -105,25 +122,29 @@ intent_prompt = """
 
                 - Focus on the customer's PRIMARY intent.
                 - CRITICAL DISTINCTION (new_search vs modify_search):
-                  * If the customer uses modification/change words or comparatives (e.g., "غير", "خلي", "خليها", "عدل", "قلل", "زود", "بدل", "أرخص", "أكبر", "أصغر", "لا مش عايز", "khali", "ghayar", "zawed", "ar5as"), ALWAYS classify as `modify_search`, EVEN IF no prior conversation is shown.
-                  * Only use `new_search` when starting a fresh search (e.g., "بدور على", "عايز شقة", "ابحث عن", "3ayez sha2a", "badawar").
+                  * If the customer modifies, replaces, or updates a filter/requirement (e.g., "غير", "خلي", "خليها", "عدل", "قلل", "زود", "بدل", "بلاش", "مش عايز", "الميزانية بقت", "أرخص", "أغلى", "أكبر", "أصغر", "khali", "ghayar", "zawed", "ar5as"), ALWAYS classify as `modify_search`.
+                  * Only use `new_search` when starting a brand-new search from scratch (e.g., "بدور على", "عايز شقة", "ابحث عن", "3ayez sha2a", "badawar").
 
                 - CRITICAL DISTINCTION (property_inquiry vs general_question vs unknown):
                   * `property_inquiry`: Any question about a specific property's location proximity, rooms, price, area, or features (e.g., "هي قريبة من...", "كام أوضة", "سعرها كام", "فيها أسانسير").
                   * `general_question`: Questions ONLY about the platform/company itself (commission, payment plans, how 3D staging works, coverage areas).
                   * `unknown`: Greetings ("هلا والله", "sabah el kheir"), mic checks ("تست تست"), filler ("ok tamam"), or off-topic chat.
-                  
+
                 - Do not confuse positive feedback with a request for alternatives.
                 - If the customer says they like a property BUT requests a change,
                 prefer modify_search.
-                
+
                 Example:
                 "الشقة حلوة بس عايز حاجة أكبر"
                 => modify_search
 
+                Example:
+                "خليها 3 غرف وبلاش التجمع"
+                => modify_search
+
                 - If the customer explicitly asks to see different properties
                 without specifying a change:
-                
+
                 "عايز اشوف شقق تانية"
                 => alternative_search
 
@@ -135,7 +156,7 @@ intent_prompt = """
 
             {conversation}
             """
- 
+
 VALID_INTENTS : Set[str] = {
     "new_search",
     "modify_search",
@@ -143,7 +164,7 @@ VALID_INTENTS : Set[str] = {
     "positive_feedback",
     "negative_feedback",
     "property_inquiry",
-    "booking_request", 
+    "booking_request",
     "general_question",
     "unknown"
 }
@@ -151,10 +172,7 @@ VALID_INTENTS : Set[str] = {
 
 from backend.agents.structured_llm import structured_llm
 llm = ChatGroq(model_name="openai/gpt-oss-20b", temperature=0)
-# llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0)
-# llm = ChatGroq(model_name="openai/gpt-oss-20b", temperature=0)
-structured_micro_llm = structured_llm(IntentDetection, timeout=DEFAULT_LLM_TIMEOUT_SEC) 
-# structured_intent_llm = llm.with_structured_output(IntentDetection)
+structured_micro_llm = structured_llm(IntentDetection, timeout=DEFAULT_LLM_TIMEOUT_SEC)
 
 intent_chain = (
     ChatPromptTemplate.from_template(intent_prompt)
@@ -163,30 +181,30 @@ intent_chain = (
 
 
 def normalize_arabic_text(text: str) -> str:
-    
+
     text = str(text)
-    
+
     # Remove Tatweel
     text = text.replace("ـ", "")
-    
+
     # Normalize Alef variations
     text = text.replace("أ", "ا")
     text = text.replace("إ", "ا")
     text = text.replace("آ", "ا")
-    
+
     # Normalize Yeh
     text = text.replace("ى", "ي")
-    
+
     # Remove Arabic diacritics
     text = re.sub(
         r"[\u0617-\u061A\u064B-\u0652]",
         "",
         text
     )
-    
+
     # Normalize whitespace
     text = re.sub(r"\s+", " ", text)
-    
+
     return text.strip()
 
 try:
@@ -232,7 +250,6 @@ def detect_intent(conversation: str) -> Dict[str, Any]:
     return result_dict
 
 
-
 # =====================================================================
 # 5. Official LangGraph Node Wrapper
 # =====================================================================
@@ -241,14 +258,16 @@ def detect_intent_node(state: AgentState) -> Dict[str, Any]:
     LangGraph Node: Reads the current conversation query from AgentState,
     detects the micro-intent, and updates the State.
     """
-    if state.get("micro_intent") == "new_search":
+    user_query = state.get("user_query") or ""
+    has_prior_reqs = state.get("customer_reqs") is not None
+
+    if state.get("micro_intent") == "new_search" and not (has_prior_reqs and _looks_like_modification(user_query)):
         print("⚡ [Micro Intent Node] Fast-pass: 'new_search' already set by Supervisor. Skipping LLM call.")
         return {
             "micro_intent": "new_search",
             "intent_confidence": 1.0,
         }
 
-    user_query = state.get("user_query") or ""
     if not user_query.strip():
         print("⚠️ [Micro Intent Node] Input query is empty. Defaulting to 'unknown'.")
         return {
@@ -259,6 +278,10 @@ def detect_intent_node(state: AgentState) -> Dict[str, Any]:
 
     safe_print(f"\n💬 [Micro Intent Node] Analyzing text: '{user_query}'")
     intent_res = detect_intent(user_query)
+
+    # لو فيه طلبات قديمة والكلام فيه صيغة تعديل واضحة، نضمن تصنيفه modify_search
+    if has_prior_reqs and _looks_like_modification(user_query) and intent_res["intent"] == "new_search":
+        intent_res["intent"] = "modify_search"
 
     print(f"🎯 Detected Intent: {intent_res['intent']} (Confidence: {intent_res['confidence']})")
     safe_print(f"💡 Reason: {intent_res.get('reason') or 'Fallback / no reason provided'}")
